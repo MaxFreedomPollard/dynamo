@@ -499,6 +499,7 @@ impl
         Err(DynamoError::builder()
             .error_type(DynamoErrorType::InvalidArgument)
             .message("request exceeds strict token budget")
+            .public_message("request exceeds strict token budget")
             .build()
             .into())
     }

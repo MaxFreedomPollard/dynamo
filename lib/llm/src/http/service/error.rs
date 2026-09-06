@@ -126,9 +126,11 @@ pub(crate) fn find_canonical_error_in_chain<'a>(
 /// Construct a typed invalid-argument error for validation performed at an
 /// HTTP protocol adapter boundary.
 pub(crate) fn invalid_argument(message: impl Into<String>) -> DynamoError {
+    let message = message.into();
     DynamoError::builder()
         .error_type(DynamoErrorType::InvalidArgument)
-        .message(message)
+        .message(message.clone())
+        .public_message(message)
         .build()
 }
 

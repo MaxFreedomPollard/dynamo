@@ -650,7 +650,7 @@ impl ErrorMessage {
         Some((
             status,
             Json(ErrorMessage {
-                message: public_message.to_string(),
+                message: error.public_message().unwrap_or(public_message).to_string(),
                 error_type: map_error_code_to_error_type(status),
                 code: status.as_u16(),
                 details: error
@@ -772,21 +772,16 @@ impl ErrorMessage {
         }
     }
 
-    /// Convert an untrusted backend [`HttpError`] into a client response.
+    /// Convert a backend [`HttpError`] into a client response.
     ///
-    /// The status remains useful protocol information, but backend message text
-    /// is diagnostic-only and must not become public merely because it used a
-    /// 4xx status.
-    fn from_backend_http_error(mut err: HttpError) -> ErrorResponse {
+    /// Dynamo backends are inside the trust boundary, so their 4xx messages are
+    /// client-safe rejection details and remain visible to the caller.
+    fn from_backend_http_error(err: HttpError) -> ErrorResponse {
         let Ok(status) = StatusCode::from_u16(err.code) else {
             return ErrorMessage::sanitized_with_details(SanitizedError::Internal, err.message);
         };
         if status.is_client_error() && status.as_u16() != 499 && status != overload_status_code() {
             tracing::debug!(status = %status, "Backend client error: {}", err.message);
-            err.message = status
-                .canonical_reason()
-                .unwrap_or("Client error")
-                .to_string();
         }
         Self::from_http_error(backend_http_error_class(status), err)
     }
@@ -5945,8 +5940,7 @@ mod tests {
         let err = http_error_from_engine(400).unwrap_err();
         let response = ErrorMessage::from_anyhow(err, BACKUP_ERROR_MESSAGE);
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.message, "Bad Request");
-        assert!(!response.1.message.contains("custom error message"));
+        assert_eq!(response.1.message, "custom error message");
     }
 
     #[test]
@@ -6211,7 +6205,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_http_error_hides_untrusted_client_error_message() {
+    fn backend_http_error_preserves_client_error_message() {
         let response = ErrorMessage::from_anyhow(
             anyhow::Error::new(HttpError {
                 code: 400,
@@ -6221,12 +6215,9 @@ mod tests {
         );
 
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.message, "Bad Request");
-        assert!(
-            !response
-                .1
-                .message
-                .contains("PRIVATE_BACKEND_HTTP_ERROR_SENTINEL")
+        assert_eq!(
+            response.1.message,
+            "PRIVATE_BACKEND_HTTP_ERROR_SENTINEL=/srv/worker.py"
         );
     }
 
@@ -6520,16 +6511,15 @@ mod tests {
     }
 
     #[test]
-    fn frontend_invalid_argument_does_not_expose_diagnostic_details() {
-        const DIAGNOSTIC: &str = "request.messages must not be empty at /srv/frontend.rs:42";
+    fn frontend_invalid_argument_exposes_client_safe_details() {
+        const DIAGNOSTIC: &str = "request.messages must not be empty";
         let response =
             ErrorMessage::from_anyhow(invalid_argument(DIAGNOSTIC).into(), BACKUP_ERROR_MESSAGE);
 
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
-        assert_eq!(response.1.message, "Invalid request");
-        assert!(response.1.details.is_none());
+        assert_eq!(response.1.message, DIAGNOSTIC);
         let body = serde_json::to_string(&response.1.0).expect("error response serializes");
-        assert!(!body.contains(DIAGNOSTIC));
+        assert!(body.contains(DIAGNOSTIC));
     }
 
     #[test]
@@ -6569,10 +6559,13 @@ mod tests {
 
         assert_eq!(response.0, StatusCode::BAD_REQUEST);
         assert_eq!(response.1.code, StatusCode::BAD_REQUEST.as_u16());
-        assert_eq!(response.1.message, "Invalid request");
+        assert_eq!(
+            response.1.message,
+            "Dynamo's SGLang backend does not currently support logprobs >= 1"
+        );
     }
     #[test]
-    fn canonical_errors_use_shared_status_and_hide_diagnostics() {
+    fn canonical_errors_use_shared_status_and_preserve_client_messages() {
         use dynamo_runtime::error::{DynamoError, ErrorClass};
 
         let cases = [
@@ -7504,6 +7497,7 @@ mod tests {
                     DynamoError::builder()
                         .error_type(error_type)
                         .message("unsupported JSON schema keyword")
+                        .public_message("unsupported JSON schema keyword")
                         .build(),
                 ),
             };
@@ -7517,7 +7511,7 @@ mod tests {
             assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
             assert_eq!(error_response.1.code, StatusCode::BAD_REQUEST.as_u16());
             assert_eq!(error_response.1.error_type, "Bad Request");
-            assert_eq!(error_response.1.message, "Invalid request");
+            assert_eq!(error_response.1.message, "unsupported JSON schema keyword");
         }
     }
 
@@ -7548,7 +7542,10 @@ mod tests {
         assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
         assert_eq!(error_response.1.code, StatusCode::BAD_REQUEST.as_u16());
         assert_eq!(error_response.1.error_type, "Bad Request");
-        assert_eq!(error_response.1.message, "Invalid request");
+        assert_eq!(
+            error_response.1.message,
+            "Dynamo's SGLang backend does not currently support logprobs >= 1"
+        );
     }
 
     #[tokio::test]
@@ -7589,7 +7586,7 @@ mod tests {
         assert_eq!(error_response.0, StatusCode::BAD_REQUEST);
         assert_eq!(error_response.1.code, StatusCode::BAD_REQUEST.as_u16());
         assert_eq!(error_response.1.error_type, "Bad Request");
-        assert_eq!(error_response.1.message, "Invalid request");
+        assert_eq!(error_response.1.message, "invalid second prompt");
     }
 
     #[tokio::test]

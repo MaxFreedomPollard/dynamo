@@ -1217,6 +1217,7 @@ fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> An
             "Request cancelled",
         ),
     };
+    let message = error.public_message().unwrap_or(message);
     AnthropicErrorBody {
         error_type: anthropic_error_type_for_status(status, "api_error").to_string(),
         message: message.to_string(),
@@ -1241,7 +1242,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
     Some(anthropic_error_unrecorded(
         status,
         "api_error",
-        public_message,
+        error.public_message().unwrap_or(public_message),
     ))
 }
 
@@ -1443,21 +1444,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_semantic_error_hides_private_diagnostic() {
+    async fn anthropic_semantic_error_hides_internal_diagnostic() {
         use dynamo_runtime::error::{DynamoError, ErrorType};
 
         let error = DynamoError::builder()
-            .error_type(ErrorType::InvalidArgument)
+            .error_type(ErrorType::Internal)
             .diagnostic("PRIVATE_DIAGNOSTIC_SENTINEL")
             .build();
         let response = anthropic_semantic_error(&error).expect("invalid request response");
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(response.into_body(), get_body_limit())
             .await
             .unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("Invalid request"));
+        assert!(body.contains("Internal server error"));
         assert!(!body.contains("PRIVATE_DIAGNOSTIC_SENTINEL"));
     }
 
@@ -1478,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_stream_error_uses_semantic_identity_without_diagnostic() {
+    fn anthropic_stream_error_hides_unmarked_diagnostic() {
         let error = dynamo_runtime::error::DynamoError::builder()
             .class(ErrorClass::InvalidRequest)
             .diagnostic("PRIVATE_STREAM_DIAGNOSTIC")

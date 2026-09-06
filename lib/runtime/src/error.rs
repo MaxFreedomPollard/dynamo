@@ -441,6 +441,9 @@ impl std::error::Error for InvalidErrorReason {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PublicDetails {
+    Message {
+        message: String,
+    },
     SizeLimit {
         limit: u64,
         actual: Option<u64>,
@@ -453,6 +456,16 @@ pub enum PublicDetails {
         limit: Option<u64>,
         remaining: Option<u64>,
     },
+}
+
+impl PublicDetails {
+    /// Returns the client-safe rejection message when one was explicitly captured.
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Message { message } => Some(message),
+            Self::SizeLimit { .. } | Self::ContextLength { .. } | Self::RateLimit { .. } => None,
+        }
+    }
 }
 
 /// Bounded operator-only diagnostic text.
@@ -607,7 +620,13 @@ impl<'de> Deserialize<'de> for DynamoError {
             .is_some_and(|class| class == raw_class.normalized());
 
         let (class, reason, public) = match reason {
-            Some(reason) if valid_reason => (raw_class, reason, representation.public),
+            Some(reason) if valid_reason => (
+                raw_class,
+                reason,
+                representation.public.or_else(|| {
+                    Self::client_safe_message(raw_class, representation.diagnostic.as_ref())
+                }),
+            ),
             _ => (
                 ErrorClass::Internal,
                 ErrorReason::from_static("runtime.invalid_error"),
@@ -682,12 +701,30 @@ impl DynamoError {
             .flatten()
     }
 
+    /// Returns the explicitly captured client-safe rejection message.
+    pub fn public_message(&self) -> Option<&str> {
+        self.public_details().and_then(PublicDetails::message)
+    }
+
     /// Returns the legacy error message view.
     pub fn message(&self) -> &str {
         self.diagnostic
             .as_ref()
             .map(Diagnostic::as_str)
             .unwrap_or_default()
+    }
+
+    fn client_safe_message(
+        class: ErrorClass,
+        diagnostic: Option<&Diagnostic>,
+    ) -> Option<PublicDetails> {
+        matches!(class, ErrorClass::Backend(BackendError::InvalidArgument))
+            .then(|| diagnostic.map(Diagnostic::as_str))
+            .flatten()
+            .filter(|message| !message.is_empty())
+            .map(|message| PublicDetails::Message {
+                message: message.to_owned(),
+            })
     }
 }
 
@@ -806,6 +843,14 @@ impl DynamoErrorBuilder {
         self.diagnostic(message)
     }
 
+    /// Set a client-safe rejection message.
+    pub fn public_message(mut self, message: impl Into<String>) -> Self {
+        self.public = Some(PublicDetails::Message {
+            message: message.into(),
+        });
+        self
+    }
+
     /// Set structured client-safe details.
     pub fn public_details(mut self, public: PublicDetails) -> Self {
         self.public = Some(public);
@@ -834,11 +879,14 @@ impl DynamoErrorBuilder {
             .is_some_and(|class| class == raw_class.normalized());
 
         if valid_reason {
+            let public = self
+                .public
+                .or_else(|| DynamoError::client_safe_message(raw_class, self.diagnostic.as_ref()));
             DynamoError {
                 class: raw_class,
                 reason,
                 diagnostic: self.diagnostic,
-                public: self.public,
+                public,
             }
         } else {
             DynamoError {
@@ -1036,6 +1084,19 @@ mod tests {
                 limit: Some(100),
                 remaining: Some(0),
             })
+        );
+    }
+
+    #[test]
+    fn backend_invalid_argument_diagnostic_is_captured_as_a_public_message() {
+        let err = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message("task_type must be CustomVoice, VoiceDesign, or Base")
+            .build();
+
+        assert_eq!(
+            err.public_message(),
+            Some("task_type must be CustomVoice, VoiceDesign, or Base")
         );
     }
 
